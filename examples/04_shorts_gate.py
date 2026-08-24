@@ -124,10 +124,14 @@ def fixed():
             (CLIP, 2.4, 1.6),    # loop: 2.4 + 1.6 = 4.0 == first segment's in-point
         ],                       # 13.4s total — inside the band
         caps_by_seg=[
-            (0, [("Riverside Market", "gold")], "hook"),      # who/where
-            (0, [("a 40-year-old noodle stall", "white")], "sub"),   # what is this
-            (1, [("hand-pulled every morning", "white")], "sub"),
-            (2, [("the broth simmers 8 hours", "white")], "sub"),
+            # S-A wants place on segment 0's first line; the "what is this" half may
+            # sit on segment 1 instead. Do NOT stack both onto segment 0: S-C caps
+            # that segment at 2.0s, so two lines there get ~0.79s each, which S-R
+            # rejects as unreadable (see the S-A note in shorts_gate.py).
+            (0, [("Riverside Market", "gold")], "hook"),             # who/where
+            (1, [("a 40-year-old noodle stall", "white")], "sub"),   # what is this
+            (2, [("hand-pulled every morning", "white")], "sub"),
+            (3, [("the broth simmers 8 hours", "white")], "sub"),
             (3, [("USD 3 a bowl", "white")], "sub"),
         ],
         bgm_folder="<your-bgm-subfolder>",

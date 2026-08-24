@@ -39,10 +39,12 @@ import sys
 from collections import defaultdict
 
 try:
-    from gate_core import make_assert, report as _report, selftest_runner
+    from gate_core import (READING_NARROW_FACTOR, display_width, make_assert,
+                           reading_units, report as _report, selftest_runner)
 except ImportError:                                  # 從別的 cwd 或單檔複製時
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from gate_core import make_assert, report as _report, selftest_runner
+    from gate_core import (READING_NARROW_FACTOR, display_width, make_assert,
+                           reading_units, report as _report, selftest_runner)
 
 # ── 常數（實測校準，改前先看 shorts-mastery-2026.md）
 DUR_MIN, DUR_MAX = 13.0, 25.0      # S-B 片長雙峰：13-25s（梗/單一驚奇型）；26-44s=死區
@@ -60,6 +62,8 @@ CAPTION_KINDS = frozenset({
     "main", "hook", "sub", "addr", "impact", "ribbon", "float_left", "float_right",
 })
 KINETIC_KINDS = frozenset({"impact", "ribbon", "float_left", "float_right"})
+# 單位是**版面格數**（全形 1 格、半形 0.5 格），不是字元數 ——
+# 否則 "BREAKING NEWS" 這種正常長度的英文巨字會被當成超長。
 KIND_CHAR_LIMIT = {"impact": 12, "ribbon": 14, "float_left": 8, "float_right": 8}
 KINETIC_MAX_RATIO = .40
 
@@ -90,12 +94,13 @@ CAP_RATE_WARN = 30.0               # 換句/分 < 此值 = 太稀（最低樣本
 # 市面樣本的 0.63-1.4s 停留是「短句」（3-6 字）；**停留必須跟字數連動**，
 # 用字/秒管，不是句/分。中文燒錄字幕舒適讀速 ~3-4 字/秒。
 # ⚠️ 位階：S-R（讀得完）> S-O（換句密度）。兩者衝突時犧牲密度——Hao 裁決可讀性優先。
-SR_WARN = 5.0                      # 字/秒 > 5 → warn
-SR_FAIL = 7.0                      # 字/秒 > 7 → fail（讀不完=白寫）
-
-
-def _nchars(txt: str) -> int:
-    return sum(1 for ch in txt if not ch.isspace())
+# 單位是**漢字等值閱讀量／秒**（見 gate_core.reading_units），不是字元數。
+# 中文一字算 1、拉丁字母算 0.45（Netflix 9 vs 20 字元/秒的公開比值）。
+# 所以下面兩個數字對中文的意義與 2026-08-06 落地時完全相同，
+# 換算回英文則約等於 11 / 15.6 字元每秒 —— 仍比 Netflix 的 20 嚴，
+# 因為燒錄字幕沒有暫停鍵。要改請用 rules={"sr_fail": ...} 校準。
+SR_WARN = 5.0                      # 等值字/秒 > 5 → warn
+SR_FAIL = 7.0                      # 等值字/秒 > 7 → fail（讀不完=白寫）
 
 
 def _is_official_go_shoot(txt: str) -> bool:
@@ -178,6 +183,11 @@ DEFAULT_RULES = {
     "white_tokens": ("white", "w"),          # 你的色表裡代表「白」的 token
     "cap_dwell_warn": CAP_DWELL_WARN,        # S-O 中位停留（warn 級）
     "cap_rate_warn": CAP_RATE_WARN,          # S-O 換句/分（warn 級）
+    "sr_warn": SR_WARN,                      # S-R 等值字/秒（warn 級）
+    "sr_fail": SR_FAIL,                      # S-R 等值字/秒（fail 級）
+    # 拉丁字母相對漢字的閱讀成本。做純英文頻道且覺得偏嚴，就調這一個鍵，
+    # 不必動 sr_fail —— 中文那半邊的校準才不會跟著被拖走。
+    "reading_narrow_factor": READING_NARROW_FACTOR,
 }
 
 
@@ -480,9 +490,9 @@ def gate_shorts(spec: dict, rules: dict = None):
         text = "".join(part for part, _color in blocks)
         official_go_shoot = bool(spec.get("battle_matchup")) and _is_official_go_shoot(text)
         if (kind in KIND_CHAR_LIMIT and not official_go_shoot
-                and _nchars(text) > KIND_CHAR_LIMIT[kind]):
-            fails.append("S-S %s 字幕 %d 字 > %d 字；強效果必須短"
-                         % (kind, _nchars(text), KIND_CHAR_LIMIT[kind]))
+                and display_width(text) > KIND_CHAR_LIMIT[kind]):
+            fails.append("S-S %s 字幕 %.1f 格 > %d 格；強效果必須短"
+                         % (kind, display_width(text), KIND_CHAR_LIMIT[kind]))
         if kind in KINETIC_KINDS:
             kinetic.append(kind)
     content_kind_count = sum(kind != "addr" for _i, _blocks, kind in caps_bs)
@@ -528,7 +538,7 @@ def gate_shorts(spec: dict, rules: dict = None):
 
     # ── S-R 閱讀速率：每條字幕 字數/停留秒（讀不完的字幕=白寫，還毀節奏感）
     for st_, en_, blocks, _k in content:
-        n = sum(_nchars(t) for t, _c in blocks)
+        n = sum(reading_units(t, pr["reading_narrow_factor"]) for t, _c in blocks)
         dwell_ = max(en_ - st_, 0.01)
         cps = n / dwell_
         full_text = "".join(t for t, _c in blocks)
@@ -537,12 +547,14 @@ def gate_shorts(spec: dict, rules: dict = None):
             # 固定倒數口令通常與現場喊聲同步，辨識方式近似標誌／節拍，不是逐字閱讀。
             # 仍由字幕安全區、最短段長及成片視覺 QA 約束。
             continue
-        if cps > SR_FAIL:
-            fails.append("S-R 讀不完：%r %d 字只停 %.2fs = %.1f 字/秒（上限 %.0f）"
-                         % (blocks[0][0].replace("\n", "/")[:12], n, dwell_, cps, SR_FAIL))
-        elif cps > SR_WARN:
-            warns.append("S-R 偏快：%r %.1f 字/秒（舒適 <%.0f）——縮短字句或拉長該段"
-                         % (blocks[0][0].replace("\n", "/")[:12], cps, SR_WARN))
+        if cps > pr["sr_fail"]:
+            fails.append("S-R 讀不完：%r 等值 %.1f 字只停 %.2fs = %.1f 等值字/秒"
+                         "（上限 %.0f）"
+                         % (blocks[0][0].replace("\n", "/")[:12], n, dwell_,
+                            cps, pr["sr_fail"]))
+        elif cps > pr["sr_warn"]:
+            warns.append("S-R 偏快：%r %.1f 等值字/秒（舒適 <%.0f）——縮短字句或拉長該段"
+                         % (blocks[0][0].replace("\n", "/")[:12], cps, pr["sr_warn"]))
 
     # ── S-O 字幕節奏（warn 級：直式的節奏主體是換句不是剪點）
     cap_rate = cap_dwell = None
@@ -914,6 +926,58 @@ def _selftest_reading_rules(check, mk, good):
               (3, [("內容三", "white")], "sub")]))[1]["warns"]))
     check("S-R 偏快（5.4 字/秒）有 warn",            # base seg0 第二條 4 字/0.74s
           any("S-R" in w for w in gate_shorts(good)[1]["warns"]))
+
+    # ── S-R 跨語系：門檻的單位是「漢字等值閱讀量」，不是字元數。
+    # 迴歸防護：拉丁字母若被當成一字一格，正常英文字幕會全數假 BLOCK
+    # （英文／雙語頻道永遠出不了片）。中文那半邊的判定必須維持原樣。
+    def en(caps):
+        return dict(mk(caps_by_seg=caps), place="Riverside Market",
+                    what="hand-pulled noodles", addr="Riverside Market, 1 Some Rd")
+
+    normal_en = en([(0, [("Riverside Market", "gold")], "hook"),
+                    (1, [("hand-pulled every morning", "white")], "sub"),
+                    (2, [("the broth simmers overnight", "white")], "sub"),
+                    (3, [("soup or dry, both have fans", "white")], "sub")])
+    check("S-R 正常英文字幕不誤殺（25 字母 / 2.7s）",
+          not any("S-R" in f for f in gate_shorts(normal_en)[1]["fails"]))
+
+    check("S-R 英文塞太多字仍被擋（59 字母 / 2.7s）",
+          any("S-R" in f for f in gate_shorts(en([
+              (0, [("Riverside Market", "gold")], "hook"),
+              (1, [("an old noodle stall that opens at five every single morning",
+                    "white")], "sub"),
+              (2, [("the broth simmers overnight", "white")], "sub"),
+              (3, [("soup or dry, both have fans", "white")], "sub")]))[1]["fails"]))
+
+    bilingual = mk(caps_by_seg=[(0, [("測試地 Riverside", "gold")], "hook"),
+                                (1, [("每天早上現拉 hand-pulled daily", "white")], "sub"),
+                                (2, [("內容二", "white")], "sub"),
+                                (3, [("內容三", "white")], "sub")])
+    check("S-R 中英雙語逐字元折算、不誤殺",
+          not any("S-R" in f for f in gate_shorts(bilingual)[1]["fails"]))
+
+    check("S-S 巨字上限用版面格數：英文 impact 不誤殺",
+          not any("S-S" in f for f in gate_shorts(en([
+              (0, [("BREAKING NEWS", "gold")], "impact"),
+              (1, [("hand-pulled every morning", "white")], "sub"),
+              (2, [("the broth simmers overnight", "white")], "sub"),
+              (3, [("soup or dry, both have fans", "white")], "sub")]))[1]["fails"]))
+
+    check("S-S 巨字上限仍擋得住中文超長 impact",
+          any("S-S" in f for f in gate_shorts(mk(caps_by_seg=[
+              (0, [("測試地", "gold")], "hook"),
+              (1, [("這是一句故意寫得非常長的巨字字幕超過上限", "white")], "impact"),
+              (2, [("內容二", "white")], "sub"),
+              (3, [("內容三", "white")], "sub")]))[1]["fails"]))
+
+    check("S-R sr_fail 可用 rules= 校準",
+          not any("S-R" in f for f in gate_shorts(
+              en([(0, [("Riverside Market", "gold")], "hook"),
+                  (1, [("an old noodle stall that opens at five every single morning",
+                        "white")], "sub"),
+                  (2, [("the broth simmers overnight", "white")], "sub"),
+                  (3, [("soup or dry, both have fans", "white")], "sub")]),
+              {"sr_fail": 12.0, "sr_warn": 10.0})[1]["fails"]))
 
     # assert_shorts 不過必須 raise（訊息帶片名 + Shorts gate FAIL）
     try:

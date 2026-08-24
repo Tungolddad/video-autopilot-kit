@@ -16,10 +16,62 @@ API:
     raise_if_failed(rep, label, title)           # "[label] title:\n  - f1\n  - f2"
     make_assert(gate_fn, label_fn, title, print_warns=False, post=None) -> assert_x
     selftest_runner(cases, width=50, list_fails=False) -> 0/1
+    reading_units(text, narrow_factor=...) -> float   # 跨語系「漢字等值閱讀量」
+    display_width(text) -> float                      # 跨語系版面格數（全形=1、半形=0.5）
 
 cp950 安全：本檔 print 只有 ASCII 標記；不做任何檔案 I/O。
 """
 from __future__ import annotations
+
+import unicodedata
+
+
+# ────────────────────────────────────────────── 跨語系文字量測
+# 「一個字」在中文和英文不是同一件事。用非空白字元數當共同單位，會讓
+# 中文校準出來的門檻在英文上變成 2 倍以上的假 BLOCK（英文頻道永遠出不了片）。
+#
+# 寬窄判定走 Unicode UAX #11 East Asian Width：W（Wide）與 F（Fullwidth）
+# 算一格，其餘（拉丁／西里爾／希臘／數字，含 A=Ambiguous）算窄。用標準而不是
+# 自己刻碼點範圍 → 之後接日文、韓文、俄文都不用再改這裡。
+
+# 讀速折算：Netflix Timed Text Style Guide 的成人內容讀速上限是
+# **拉丁語系 20 字元/秒、中日韓 9 字元/秒** → 9/20 = 0.45。
+# 也就是「一個漢字的閱讀成本 ≈ 2.2 個拉丁字母」。這個數字有公開出處，
+# 不是我們自己湊的；各 gate 的門檻仍是各自的【範例校準值】。
+READING_NARROW_FACTOR = 0.45
+
+# 版面折算：全形／半形本來就是 2:1 的字身寬度定義（UAX #11），與讀速無關，
+# 所以刻意不與上面共用同一個係數。
+DISPLAY_NARROW_FACTOR = 0.5
+
+
+def _is_wide(ch: str) -> bool:
+    return unicodedata.east_asian_width(ch) in ("W", "F")
+
+
+def reading_units(text, narrow_factor: float = READING_NARROW_FACTOR) -> float:
+    """把任意語言的字幕文字換算成「漢字等值閱讀量」。空白不計。
+
+    中文 7 個字 -> 7.0；英文 7 個字母 -> 3.15；中英夾雜逐字元分別折算，
+    所以雙語 hook 不會因為拉丁字母多就被誤判成讀不完。
+    """
+    total = 0.0
+    for ch in str(text):
+        if ch.isspace():
+            continue
+        total += 1.0 if _is_wide(ch) else narrow_factor
+    return total
+
+
+def display_width(text, narrow_factor: float = DISPLAY_NARROW_FACTOR) -> float:
+    """版面格數：全形字 1 格、半形字 0.5 格。空白計入（版面要佔位）。
+
+    用於「巨字／浮空字最多幾格」這類**視覺**上限，不用於讀速。
+    """
+    total = 0.0
+    for ch in str(text):
+        total += 1.0 if _is_wide(ch) else narrow_factor
+    return total
 
 
 # ────────────────────────────────────────────── 回傳結構
