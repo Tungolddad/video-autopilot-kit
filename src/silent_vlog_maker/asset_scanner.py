@@ -13,6 +13,10 @@ silent_vlog_maker.asset_scanner — Auto-populate assets/index.json by scanning 
 scan_all_assets 在 v0.3 模式只補缺不清洗人工語意層。
 self-test：python -m silent_vlog_maker.asset_scanner
 """
+# `str | None` 這類 PEP 604 註解在 Python 3.9 會在 def 執行時 TypeError；
+# README 宣告支援 3.9+，所以延後註解求值（3.7+ 都有效）。
+from __future__ import annotations
+
 import json
 import subprocess
 import sys

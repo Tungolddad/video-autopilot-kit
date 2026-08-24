@@ -11,7 +11,12 @@ dist-release-*/
 dist-v*/
 reports/
 .rd/
-.github/
+# .github：本機 workflow 草稿仍然不入庫（59b78cc 的原意），
+# 但追蹤中的 CI 必須進 repo，否則 GitHub 根本看不到它。
+.github/*
+!.github/workflows/
+.github/workflows/*
+!.github/workflows/health.yml
 data/
 
 # ── 媒體 / 素材（版權 + 體積，絕不入庫）──

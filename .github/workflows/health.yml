@@ -1,0 +1,59 @@
+# 這個 repo 的品質證據原本只存在於「有人在自己機器上跑過」。
+# 這條 workflow 把 SETUP.md 已經要求的兩個指令變成合併前的機械閘門。
+name: health
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: health-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.9 是 README／SETUP 對外承諾的下限，跑它才擋得住「只在新版能跑」的語法；
+        # 3.12 代表目前的實際使用版本。兩個都實測綠過才寫進來。
+        python-version: ["3.9", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version | head -1
+
+      - name: Install Python dependencies
+        # opencv 必須是 contrib 版：一般的 opencv-python 沒有 CSRT tracker，
+        # src/tracked_graphics.py 會直接 RED（RuntimeError: OpenCV CSRT tracker is unavailable）。
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install Pillow numpy opencv-contrib-python-headless
+
+      - name: System health (所有模組 self-test)
+        run: python src/system_health.py
+
+      - name: Runnable examples
+        # system_health 不會 import examples/，所以 src/ 與範例之間的 API 漂移
+        # 只有這一步擋得住 —— v0.13.1 那次重寫就是這樣把 examples/04 與 06 弄壞而沒人發現。
+        run: |
+          for example in examples/0*.py; do
+            echo "::group::$example"
+            python "$example" > /dev/null
+            echo "::endgroup::"
+          done
