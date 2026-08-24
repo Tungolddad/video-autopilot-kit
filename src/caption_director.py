@@ -14,7 +14,24 @@
 from __future__ import annotations
 
 import math
+import os
 import re
+import sys
+import unicodedata
+
+_GATE_CORE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "longform_maker")
+
+try:
+    if _GATE_CORE_DIR not in sys.path:
+        sys.path.insert(0, _GATE_CORE_DIR)
+    from gate_core import display_width
+except ImportError:                       # ── fallback：單檔複製也要能跑
+    def display_width(text, narrow_factor: float = 0.5) -> float:
+        """版面格數：全形字 1 格、半形字 0.5 格（UAX #11 East Asian Width）。"""
+        return sum(1.0 if unicodedata.east_asian_width(ch) in ("W", "F")
+                   else narrow_factor
+                   for ch in str(text))
 
 
 SHORT_MODES = frozenset({"clean", "impact", "ribbon", "float_left", "float_right"})
@@ -23,7 +40,12 @@ RENDER_KINDS = frozenset({
     "main", "hook", "sub", "addr", "impact", "ribbon", "float_left", "float_right",
 })
 
+# 單位是**版面格數**（全形 1 格、半形 0.5 格），不是字元數 —— 否則同樣寬度的
+# 英文巨字會因為半形字母比較多而被誤判成超長（中文頻道行為不變）。
 MODE_CHAR_LIMIT = {"impact": 12, "ribbon": 10, "float_left": 8, "float_right": 8}
+
+# 長片強調 overlay 的標籤寬度上限（同樣是版面格數）。
+OVERLAY_LABEL_MAX_WIDTH = 10
 
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)?(?:%|倍|萬|千|元|秒|分|顆|款|個|次)?", re.I)
 _STEP = re.compile(r"第\s*[一二三四五六七八九十\d]+\s*[步點]|首先|接著|再來|最後|重點|結論")
@@ -127,7 +149,7 @@ def segment_text(text: str, highlights: list[dict] | None = None) -> list[tuple[
 
 def _mode_for(row: dict, index: int, energy: float) -> tuple[str, int, str]:
     text = row["text"]
-    n = _nchars(text)
+    n = display_width(text)
     source_kind = str(row.get("source_kind", ""))
     if source_kind == "addr":
         return "clean", 99, "persistent_address"
@@ -171,7 +193,7 @@ def _longform_emphasis_overlays(rows: list[dict], duration: float, domain: str) 
             label, mode, color, priority = keyword, "keyword", secondary, 4
         else:
             continue
-        if _nchars(label) > 10:
+        if display_width(label) > OVERLAY_LABEL_MAX_WIDTH:
             continue
         start = float(row["start"])
         asset_hint = _glow_asset_hint(text)
@@ -286,7 +308,7 @@ def validate_caption_system(plan: dict, duration: float) -> list[str]:
         for i, overlay in enumerate(overlays):
             if overlay.get("mode") not in {"number", "keyword"}:
                 bad.append("unknown longform overlay mode")
-            if _nchars(str(overlay.get("text", ""))) > 10:
+            if display_width(str(overlay.get("text", ""))) > OVERLAY_LABEL_MAX_WIDTH:
                 bad.append("longform overlay text too long")
             if float(overlay.get("start", 0)) < 0 or float(overlay.get("end", 0)) > float(duration) + .05:
                 bad.append("longform overlay outside duration")
@@ -307,7 +329,7 @@ def validate_caption_system(plan: dict, duration: float) -> list[str]:
             bad.append("caption outside duration")
         if mode in KINETIC_MODES:
             kinetic += 1
-            if _nchars(text) > MODE_CHAR_LIMIT[mode]:
+            if display_width(text) > MODE_CHAR_LIMIT[mode]:
                 bad.append("%s caption too long" % mode)
         for highlight in event.get("highlights") or []:
             colors.add(highlight.get("color"))
@@ -373,8 +395,8 @@ def audit_render_caps(caps: list) -> list[str]:
         text = "".join(str(part) for part, _color in pieces)
         if kind not in RENDER_KINDS:
             bad.append("unknown render kind %r" % kind)
-        if kind in MODE_CHAR_LIMIT and _nchars(text) > MODE_CHAR_LIMIT[kind]:
-            bad.append("%s exceeds %d chars" % (kind, MODE_CHAR_LIMIT[kind]))
+        if kind in MODE_CHAR_LIMIT and display_width(text) > MODE_CHAR_LIMIT[kind]:
+            bad.append("%s exceeds %d cells" % (kind, MODE_CHAR_LIMIT[kind]))
         if kind in KINETIC_MODES:
             kinetic += 1
         colors.update(color for _text, color in pieces if color not in ("white", "w"))

@@ -10,9 +10,10 @@
   【內容】S-J 讀畫面文字（品名+價格）/ S-K 運鏡不移開主體 / S-L 品名取該主體正上方那張牌
 
 API:
-    expand_caps(spec)     -> [(start, end, blocks, kind)]   # 由 segment 索引算時間
-    gate_shorts(spec)     -> (ok, report)                   # 全規則檢查
-    assert_shorts(spec)   -> spec（含展開後 caps）           # build 前呼叫，不過直接 raise
+    merge_rules(rules=None, platform=None) -> dict   # 預設 ← 平台 ← 你的覆寫（後者優先）
+    expand_caps(spec, rules=None) -> [(start, end, blocks, kind)]   # 由 segment 索引算時間
+    gate_shorts(spec, rules=None) -> (ok, report)                   # 全規則檢查
+    assert_shorts(spec, rules=None) -> spec（含展開後 caps）  # build 前呼叫，不過直接 raise
 
 spec 結構（一支 Short）:
     {
@@ -38,10 +39,12 @@ import sys
 from collections import defaultdict
 
 try:
-    from gate_core import make_assert, report as _report, selftest_runner
+    from gate_core import (READING_NARROW_FACTOR, display_width, make_assert,
+                           reading_units, report as _report, selftest_runner)
 except ImportError:                                  # 從別的 cwd 或單檔複製時
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from gate_core import make_assert, report as _report, selftest_runner
+    from gate_core import (READING_NARROW_FACTOR, display_width, make_assert,
+                           reading_units, report as _report, selftest_runner)
 
 # ── 常數（實測校準，改前先看 shorts-mastery-2026.md）
 DUR_MIN, DUR_MAX = 13.0, 25.0      # S-B 片長雙峰：13-25s（梗/單一驚奇型）；26-44s=死區
@@ -59,6 +62,8 @@ CAPTION_KINDS = frozenset({
     "main", "hook", "sub", "addr", "impact", "ribbon", "float_left", "float_right",
 })
 KINETIC_KINDS = frozenset({"impact", "ribbon", "float_left", "float_right"})
+# 單位是**版面格數**（全形 1 格、半形 0.5 格），不是字元數 ——
+# 否則 "BREAKING NEWS" 這種正常長度的英文巨字會被當成超長。
 KIND_CHAR_LIMIT = {"impact": 12, "ribbon": 14, "float_left": 8, "float_right": 8}
 KINETIC_MAX_RATIO = .40
 
@@ -68,9 +73,9 @@ KINETIC_MAX_RATIO = .40
 # → **死區不可跨平台套用**。不分平台硬擋 = 假 BLOCK（同 M111 家族）。
 # 依據 → references/competitor-vertical-teardown-2026.md §7
 PLATFORM_RULES = {
-    "yt_shorts": {"dur_min": 13.0, "dur_max": 25.0, "deadzone": (25.001, 44.999)},
-    "ig_reels":  {"dur_min": 13.0, "dur_max": 60.0, "deadzone": None},
-    "fb_reels":  {"dur_min": 13.0, "dur_max": 60.0, "deadzone": None},
+    "yt_shorts": {"dur_min": 13.0, "dur_max": 25.0, "dur_deadzone": (25.001, 44.999)},
+    "ig_reels":  {"dur_min": 13.0, "dur_max": 60.0, "dur_deadzone": None},
+    "fb_reels":  {"dur_min": 13.0, "dur_max": 60.0, "dur_deadzone": None},
 }
 DEFAULT_PLATFORM = "yt_shorts"     # 不指定就沿用舊行為（向後相容）
 
@@ -89,12 +94,13 @@ CAP_RATE_WARN = 30.0               # 換句/分 < 此值 = 太稀（最低樣本
 # 市面樣本的 0.63-1.4s 停留是「短句」（3-6 字）；**停留必須跟字數連動**，
 # 用字/秒管，不是句/分。中文燒錄字幕舒適讀速 ~3-4 字/秒。
 # ⚠️ 位階：S-R（讀得完）> S-O（換句密度）。兩者衝突時犧牲密度——Hao 裁決可讀性優先。
-SR_WARN = 5.0                      # 字/秒 > 5 → warn
-SR_FAIL = 7.0                      # 字/秒 > 7 → fail（讀不完=白寫）
-
-
-def _nchars(txt: str) -> int:
-    return sum(1 for ch in txt if not ch.isspace())
+# 單位是**漢字等值閱讀量／秒**（見 gate_core.reading_units），不是字元數。
+# 中文一字算 1、拉丁字母算 0.45（Netflix 9 vs 20 字元/秒的公開比值）。
+# 所以下面兩個數字對中文的意義與 2026-08-06 落地時完全相同，
+# 換算回英文則約等於 11 / 15.6 字元每秒 —— 仍比 Netflix 的 20 嚴，
+# 因為燒錄字幕沒有暫停鍵。要改請用 rules={"sr_fail": ...} 校準。
+SR_WARN = 5.0                      # 等值字/秒 > 5 → warn
+SR_FAIL = 7.0                      # 等值字/秒 > 7 → fail（讀不完=白寫）
 
 
 def _is_official_go_shoot(txt: str) -> bool:
@@ -154,13 +160,64 @@ def _first_frame_quality(spec: dict):
             "top": sorted(pool, reverse=True)[:3]}
 
 
+# ────────────────────────────────────────────── 可覆寫的門檻
+# ⚠️ 全部是【範例校準值】，不是宇宙常數 —— 請用你自己的 3-5 支片重新量。
+# 這裡不重抄任何數字：一律從上面的常數／平台表展開，單一來源 → 兩邊不可能對不上。
+#
+#     my_rules = {"dur_min": 26.0, "dur_max": 60.0, "dur_deadzone": None}
+#     ok, rep = gate_shorts(spec, my_rules)      # 只寫要改的鍵，其餘沿用預設
+#     ready  = assert_shorts(spec, my_rules)     # build 前呼叫，不過直接 raise
+
+DEFAULT_RULES = {
+    # S-B 片長帶 + 死區由 PLATFORM_RULES 提供，這裡展開的是 DEFAULT_PLATFORM 那組
+    **PLATFORM_RULES[DEFAULT_PLATFORM],
+    "dur_max_slack": 0.5,                    # 上限容差（湊整秒用）
+    "first_cut_max": FIRST_CUT_MAX,          # S-C 首刀
+    "loop_tol": LOOP_TOL,                    # S-D loop 對齊容差
+    "tail_clear": TAIL_CLEAR,                # loop 接點淨空
+    "cap_pad": CAP_PAD,                      # S-F 字幕段內留邊
+    "cap_gap": CAP_GAP,                      # S-F 同段多條間隔
+    "cap_min_each": 0.45,                    # 每條字幕至少要有的秒數（塞不下就擋）
+    "nonwhite_max_ratio": NONWHITE_MAX_RATIO,      # S-I white-first
+    "nonwhite_max_colors": NONWHITE_MAX_COLORS,
+    "white_tokens": ("white", "w"),          # 你的色表裡代表「白」的 token
+    "cap_dwell_warn": CAP_DWELL_WARN,        # S-O 中位停留（warn 級）
+    "cap_rate_warn": CAP_RATE_WARN,          # S-O 換句/分（warn 級）
+    "sr_warn": SR_WARN,                      # S-R 等值字/秒（warn 級）
+    "sr_fail": SR_FAIL,                      # S-R 等值字/秒（fail 級）
+    # 拉丁字母相對漢字的閱讀成本。做純英文頻道且覺得偏嚴，就調這一個鍵，
+    # 不必動 sr_fail —— 中文那半邊的校準才不會跟著被拖走。
+    "reading_narrow_factor": READING_NARROW_FACTOR,
+}
+
+
+def merge_rules(rules: dict = None, platform: str = None) -> dict:
+    """DEFAULT_RULES ← platform 預設 ← 你的 `rules` 覆寫（**後者永遠贏**）。
+
+    平台名／鍵名打錯都當場 raise —— 靜默沿用預設 = 你以為覆寫了其實沒有。
+    """
+    r = dict(DEFAULT_RULES)
+    if platform is not None:
+        if platform not in PLATFORM_RULES:
+            raise AssertionError("unknown platform %r; valid: %s"
+                                 % (platform, ", ".join(sorted(PLATFORM_RULES))))
+        r.update(PLATFORM_RULES[platform])
+    for k, v in (rules or {}).items():
+        if k not in DEFAULT_RULES:
+            raise AssertionError("unknown rule key %r; valid: %s"
+                                 % (k, ", ".join(sorted(DEFAULT_RULES))))
+        r[k] = v
+    return r
+
+
 # ────────────────────────────────────────────── 字幕展開（S-F）
 
-def expand_caps(spec: dict) -> list:
+def expand_caps(spec: dict, rules: dict = None) -> list:
     """caps_by_seg（綁 segment 索引）→ 時間軸字幕；同段多條自動平分。
 
     人不再手算時間 → 「字幕配錯段」在結構上不可能發生（2026-07-27 s17 整組晚一段的教訓）。
     """
+    r = merge_rules(rules)
     bounds, acc = [], 0.0
     for _f, _i, d in spec["segs"]:
         bounds.append((round(acc, 3), round(acc + d, 3)))
@@ -177,13 +234,13 @@ def expand_caps(spec: dict) -> list:
         b0, b1 = bounds[idx]
         items = by[idx]
         n = len(items)
-        usable = (b1 - b0) - CAP_PAD * 2 - CAP_GAP * (n - 1)
-        if usable <= 0.45 * n:
+        usable = (b1 - b0) - r["cap_pad"] * 2 - r["cap_gap"] * (n - 1)
+        if usable <= r["cap_min_each"] * n:
             raise AssertionError(
                 "%s seg%d 長 %.1fs 塞不下 %d 條字幕" % (spec["name"], idx, b1 - b0, n))
         each = usable / n
         for i, (blocks, kind) in enumerate(items):
-            st = round(b0 + CAP_PAD + i * (each + CAP_GAP), 2)
+            st = round(b0 + r["cap_pad"] + i * (each + r["cap_gap"]), 2)
             out.append((st, round(st + each, 2), blocks, kind))
     return sorted(out)
 
@@ -299,8 +356,11 @@ def _battle_result_findings(spec: dict) -> tuple[list[str], list[str]]:
 
 # ────────────────────────────────────────────── 總閘門
 
-def gate_shorts(spec: dict):
-    """回傳 (ok, report)。report["fails"] 非空 = 不准出片。"""
+def gate_shorts(spec: dict, rules: dict = None):
+    """回傳 (ok, report)。report["fails"] 非空 = 不准出片。
+
+    `rules` 逐鍵覆寫門檻（見 DEFAULT_RULES），優先於 spec["platform"] 帶進來的片長帶。
+    """
     fails, warns = [], []
     name = spec.get("name", "?")
 
@@ -325,11 +385,10 @@ def gate_shorts(spec: dict):
     plat = spec.get("platform", DEFAULT_PLATFORM)
     if plat not in PLATFORM_RULES:
         fails.append("S-B 未知平台 %r（可用：%s）" % (plat, "/".join(PLATFORM_RULES)))
-        pr = PLATFORM_RULES[DEFAULT_PLATFORM]
-    else:
-        pr = PLATFORM_RULES[plat]
-    dz = pr["deadzone"]
-    if not (pr["dur_min"] - 0.01 <= dur <= pr["dur_max"] + 0.5):
+        plat = DEFAULT_PLATFORM
+    pr = merge_rules(rules, plat)
+    dz = pr["dur_deadzone"]
+    if not (pr["dur_min"] - 0.01 <= dur <= pr["dur_max"] + pr["dur_max_slack"]):
         if dz and dz[0] <= dur <= dz[1]:
             fails.append("S-B 片長 %.1fs 落在 %d-%ds 死區（兩頭不沾；平台=%s）"
                          % (dur, math.ceil(dz[0]), math.floor(dz[1]), plat))
@@ -338,7 +397,7 @@ def gate_shorts(spec: dict):
                          % (dur, pr["dur_min"], pr["dur_max"], plat))
 
     # ── S-C 首刀 2 秒法則
-    if segs[0][2] > FIRST_CUT_MAX:
+    if segs[0][2] > pr["first_cut_max"]:
         fails.append("S-C 首刀 %.1fs > 2.0s（2 秒內要有變化）" % segs[0][2])
 
     # ── S-D loop：末段須回首段同 clip，且結束點對齊首段起點
@@ -346,7 +405,7 @@ def gate_shorts(spec: dict):
         fails.append("S-D 末段未回首段 clip（loop 不成立）")
     else:
         lend = segs[-1][1] + segs[-1][2]
-        if abs(lend - segs[0][1]) > LOOP_TOL:
+        if abs(lend - segs[0][1]) > pr["loop_tol"]:
             fails.append("S-D loop 未對齊：末段收在 %.1fs、首段起於 %.1fs"
                          "（運鏡片必須對齊末幀==首幀）" % (lend, segs[0][1]))
 
@@ -431,9 +490,9 @@ def gate_shorts(spec: dict):
         text = "".join(part for part, _color in blocks)
         official_go_shoot = bool(spec.get("battle_matchup")) and _is_official_go_shoot(text)
         if (kind in KIND_CHAR_LIMIT and not official_go_shoot
-                and _nchars(text) > KIND_CHAR_LIMIT[kind]):
-            fails.append("S-S %s 字幕 %d 字 > %d 字；強效果必須短"
-                         % (kind, _nchars(text), KIND_CHAR_LIMIT[kind]))
+                and display_width(text) > KIND_CHAR_LIMIT[kind]):
+            fails.append("S-S %s 字幕 %.1f 格 > %d 格；強效果必須短"
+                         % (kind, display_width(text), KIND_CHAR_LIMIT[kind]))
         if kind in KINETIC_KINDS:
             kinetic.append(kind)
     content_kind_count = sum(kind != "addr" for _i, _blocks, kind in caps_bs)
@@ -448,13 +507,15 @@ def gate_shorts(spec: dict):
     # ── S-I white-first
     toks = [t for _i, blocks, _k in caps_bs for t in blocks]
     if toks:
-        nonwhite = [t for t in toks if t[1] not in ("white", "w")]
+        nonwhite = [t for t in toks if t[1] not in tuple(pr["white_tokens"])]
         ratio = len(nonwhite) / len(toks)
         cols = set(t[1] for t in nonwhite)
-        if ratio > NONWHITE_MAX_RATIO:
-            fails.append("S-I 非白字比例 %.0f%% > 35%%" % (ratio * 100))
-        if len(cols) > NONWHITE_MAX_COLORS:
-            fails.append("S-I 非白色數 %d > 2 種：%s" % (len(cols), sorted(cols)))
+        if ratio > pr["nonwhite_max_ratio"]:
+            fails.append("S-I 非白字比例 %.0f%% > %.0f%%"
+                         % (ratio * 100, pr["nonwhite_max_ratio"] * 100))
+        if len(cols) > pr["nonwhite_max_colors"]:
+            fails.append("S-I 非白色數 %d > %d 種：%s"
+                         % (len(cols), pr["nonwhite_max_colors"], sorted(cols)))
 
     # ── S-P 高風險宣稱要付得出證據（無佐證 = FAIL）
     ev = spec.get("evidence") or {}
@@ -470,14 +531,14 @@ def gate_shorts(spec: dict):
         return False, _report(fails, warns, dur=dur)
 
     # ── 展開字幕後再驗（S-H 不跨 cut 由 expand 保證；這裡驗尾淨空）
-    caps = expand_caps(spec)
+    caps = expand_caps(spec, rules)
     content = [c for c in caps if c[3] != "addr"]
-    if content and content[-1][1] > dur - TAIL_CLEAR:
-        fails.append("S-D 末字幕距片尾 <%.1fs（loop 接點要乾淨）" % TAIL_CLEAR)
+    if content and content[-1][1] > dur - pr["tail_clear"]:
+        fails.append("S-D 末字幕距片尾 <%.1fs（loop 接點要乾淨）" % pr["tail_clear"])
 
     # ── S-R 閱讀速率：每條字幕 字數/停留秒（讀不完的字幕=白寫，還毀節奏感）
     for st_, en_, blocks, _k in content:
-        n = sum(_nchars(t) for t, _c in blocks)
+        n = sum(reading_units(t, pr["reading_narrow_factor"]) for t, _c in blocks)
         dwell_ = max(en_ - st_, 0.01)
         cps = n / dwell_
         full_text = "".join(t for t, _c in blocks)
@@ -486,12 +547,14 @@ def gate_shorts(spec: dict):
             # 固定倒數口令通常與現場喊聲同步，辨識方式近似標誌／節拍，不是逐字閱讀。
             # 仍由字幕安全區、最短段長及成片視覺 QA 約束。
             continue
-        if cps > SR_FAIL:
-            fails.append("S-R 讀不完：%r %d 字只停 %.2fs = %.1f 字/秒（上限 %.0f）"
-                         % (blocks[0][0].replace("\n", "/")[:12], n, dwell_, cps, SR_FAIL))
-        elif cps > SR_WARN:
-            warns.append("S-R 偏快：%r %.1f 字/秒（舒適 <%.0f）——縮短字句或拉長該段"
-                         % (blocks[0][0].replace("\n", "/")[:12], cps, SR_WARN))
+        if cps > pr["sr_fail"]:
+            fails.append("S-R 讀不完：%r 等值 %.1f 字只停 %.2fs = %.1f 等值字/秒"
+                         "（上限 %.0f）"
+                         % (blocks[0][0].replace("\n", "/")[:12], n, dwell_,
+                            cps, pr["sr_fail"]))
+        elif cps > pr["sr_warn"]:
+            warns.append("S-R 偏快：%r %.1f 等值字/秒（舒適 <%.0f）——縮短字句或拉長該段"
+                         % (blocks[0][0].replace("\n", "/")[:12], cps, pr["sr_warn"]))
 
     # ── S-O 字幕節奏（warn 級：直式的節奏主體是換句不是剪點）
     cap_rate = cap_dwell = None
@@ -500,13 +563,13 @@ def gate_shorts(spec: dict):
         cap_dwell = dwells[len(dwells) // 2] if len(dwells) % 2 else \
             round((dwells[len(dwells) // 2 - 1] + dwells[len(dwells) // 2]) / 2, 3)
         cap_rate = round(len(content) / dur * 60, 1)
-        if cap_dwell > CAP_DWELL_WARN:
+        if cap_dwell > pr["cap_dwell_warn"]:
             warns.append("S-O 字幕中位停留 %.2fs > %.1fs —— 直式的節奏主體是換句不是剪點，"
                          "市面樣本 0.63-1.43s（competitor-vertical-teardown §2）"
-                         % (cap_dwell, CAP_DWELL_WARN))
-        if cap_rate < CAP_RATE_WARN:
+                         % (cap_dwell, pr["cap_dwell_warn"]))
+        if cap_rate < pr["cap_rate_warn"]:
             warns.append("S-O 換句 %.1f 句/分 < %.0f —— 市面樣本 39.7-75.4，字幕偏稀"
-                         % (cap_rate, CAP_RATE_WARN))
+                         % (cap_rate, pr["cap_rate_warn"]))
 
     # ── S-Q 首幀技術品質（warn 級；S-N 內容判斷仍歸人，這裡只抓「選了池裡最軟的一格」）
     q = _first_frame_quality(spec)
@@ -531,11 +594,16 @@ def _attach_addr(spec: dict, rep: dict) -> dict:
     return dict(spec, caps=sorted(caps), _dur=rep["dur"], _warns=rep["warns"])
 
 
-# build 前呼叫：不過直接 raise；過了回傳含展開 caps 的 spec（附地址常駐條）。
-assert_shorts = make_assert(gate_shorts,
-                            lambda spec: spec.get("name", "?"),
-                            "Shorts gate FAIL",
-                            post=_attach_addr)
+def assert_shorts(spec: dict, rules: dict = None) -> dict:
+    """build 前呼叫：不過直接 raise；過了回傳含展開 caps 的 spec（附地址常駐條）。"""
+    merge_rules(rules)          # 先驗鍵名：打錯的話當場 raise，不用等跑完 gate
+    # ⚠️ 往下傳的是**原始 rules**，不是先 merge 好的 dict ——
+    # merge 好的 dict 會蓋掉 spec["platform"] 帶進來的片長帶（平台層在覆寫層之前）。
+    _assert = make_assert(lambda sp: gate_shorts(sp, rules),
+                          lambda sp: sp.get("name", "?"),
+                          "Shorts gate FAIL",
+                          post=_attach_addr)
+    return _assert(spec)
 
 
 # ────────────────────────────────────────────── self-test
@@ -858,6 +926,58 @@ def _selftest_reading_rules(check, mk, good):
               (3, [("內容三", "white")], "sub")]))[1]["warns"]))
     check("S-R 偏快（5.4 字/秒）有 warn",            # base seg0 第二條 4 字/0.74s
           any("S-R" in w for w in gate_shorts(good)[1]["warns"]))
+
+    # ── S-R 跨語系：門檻的單位是「漢字等值閱讀量」，不是字元數。
+    # 迴歸防護：拉丁字母若被當成一字一格，正常英文字幕會全數假 BLOCK
+    # （英文／雙語頻道永遠出不了片）。中文那半邊的判定必須維持原樣。
+    def en(caps):
+        return dict(mk(caps_by_seg=caps), place="Riverside Market",
+                    what="hand-pulled noodles", addr="Riverside Market, 1 Some Rd")
+
+    normal_en = en([(0, [("Riverside Market", "gold")], "hook"),
+                    (1, [("hand-pulled every morning", "white")], "sub"),
+                    (2, [("the broth simmers overnight", "white")], "sub"),
+                    (3, [("soup or dry, both have fans", "white")], "sub")])
+    check("S-R 正常英文字幕不誤殺（25 字母 / 2.7s）",
+          not any("S-R" in f for f in gate_shorts(normal_en)[1]["fails"]))
+
+    check("S-R 英文塞太多字仍被擋（59 字母 / 2.7s）",
+          any("S-R" in f for f in gate_shorts(en([
+              (0, [("Riverside Market", "gold")], "hook"),
+              (1, [("an old noodle stall that opens at five every single morning",
+                    "white")], "sub"),
+              (2, [("the broth simmers overnight", "white")], "sub"),
+              (3, [("soup or dry, both have fans", "white")], "sub")]))[1]["fails"]))
+
+    bilingual = mk(caps_by_seg=[(0, [("測試地 Riverside", "gold")], "hook"),
+                                (1, [("每天早上現拉 hand-pulled daily", "white")], "sub"),
+                                (2, [("內容二", "white")], "sub"),
+                                (3, [("內容三", "white")], "sub")])
+    check("S-R 中英雙語逐字元折算、不誤殺",
+          not any("S-R" in f for f in gate_shorts(bilingual)[1]["fails"]))
+
+    check("S-S 巨字上限用版面格數：英文 impact 不誤殺",
+          not any("S-S" in f for f in gate_shorts(en([
+              (0, [("BREAKING NEWS", "gold")], "impact"),
+              (1, [("hand-pulled every morning", "white")], "sub"),
+              (2, [("the broth simmers overnight", "white")], "sub"),
+              (3, [("soup or dry, both have fans", "white")], "sub")]))[1]["fails"]))
+
+    check("S-S 巨字上限仍擋得住中文超長 impact",
+          any("S-S" in f for f in gate_shorts(mk(caps_by_seg=[
+              (0, [("測試地", "gold")], "hook"),
+              (1, [("這是一句故意寫得非常長的巨字字幕超過上限", "white")], "impact"),
+              (2, [("內容二", "white")], "sub"),
+              (3, [("內容三", "white")], "sub")]))[1]["fails"]))
+
+    check("S-R sr_fail 可用 rules= 校準",
+          not any("S-R" in f for f in gate_shorts(
+              en([(0, [("Riverside Market", "gold")], "hook"),
+                  (1, [("an old noodle stall that opens at five every single morning",
+                        "white")], "sub"),
+                  (2, [("the broth simmers overnight", "white")], "sub"),
+                  (3, [("soup or dry, both have fans", "white")], "sub")]),
+              {"sr_fail": 12.0, "sr_warn": 10.0})[1]["fails"]))
 
     # assert_shorts 不過必須 raise（訊息帶片名 + Shorts gate FAIL）
     try:
