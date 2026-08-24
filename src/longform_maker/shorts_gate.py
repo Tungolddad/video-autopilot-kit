@@ -10,9 +10,10 @@
   【內容】S-J 讀畫面文字（品名+價格）/ S-K 運鏡不移開主體 / S-L 品名取該主體正上方那張牌
 
 API:
-    expand_caps(spec)     -> [(start, end, blocks, kind)]   # 由 segment 索引算時間
-    gate_shorts(spec)     -> (ok, report)                   # 全規則檢查
-    assert_shorts(spec)   -> spec（含展開後 caps）           # build 前呼叫，不過直接 raise
+    merge_rules(rules=None, platform=None) -> dict   # 預設 ← 平台 ← 你的覆寫（後者優先）
+    expand_caps(spec, rules=None) -> [(start, end, blocks, kind)]   # 由 segment 索引算時間
+    gate_shorts(spec, rules=None) -> (ok, report)                   # 全規則檢查
+    assert_shorts(spec, rules=None) -> spec（含展開後 caps）  # build 前呼叫，不過直接 raise
 
 spec 結構（一支 Short）:
     {
@@ -68,9 +69,9 @@ KINETIC_MAX_RATIO = .40
 # → **死區不可跨平台套用**。不分平台硬擋 = 假 BLOCK（同 M111 家族）。
 # 依據 → references/competitor-vertical-teardown-2026.md §7
 PLATFORM_RULES = {
-    "yt_shorts": {"dur_min": 13.0, "dur_max": 25.0, "deadzone": (25.001, 44.999)},
-    "ig_reels":  {"dur_min": 13.0, "dur_max": 60.0, "deadzone": None},
-    "fb_reels":  {"dur_min": 13.0, "dur_max": 60.0, "deadzone": None},
+    "yt_shorts": {"dur_min": 13.0, "dur_max": 25.0, "dur_deadzone": (25.001, 44.999)},
+    "ig_reels":  {"dur_min": 13.0, "dur_max": 60.0, "dur_deadzone": None},
+    "fb_reels":  {"dur_min": 13.0, "dur_max": 60.0, "dur_deadzone": None},
 }
 DEFAULT_PLATFORM = "yt_shorts"     # 不指定就沿用舊行為（向後相容）
 
@@ -154,13 +155,59 @@ def _first_frame_quality(spec: dict):
             "top": sorted(pool, reverse=True)[:3]}
 
 
+# ────────────────────────────────────────────── 可覆寫的門檻
+# ⚠️ 全部是【範例校準值】，不是宇宙常數 —— 請用你自己的 3-5 支片重新量。
+# 這裡不重抄任何數字：一律從上面的常數／平台表展開，單一來源 → 兩邊不可能對不上。
+#
+#     my_rules = {"dur_min": 26.0, "dur_max": 60.0, "dur_deadzone": None}
+#     ok, rep = gate_shorts(spec, my_rules)      # 只寫要改的鍵，其餘沿用預設
+#     ready  = assert_shorts(spec, my_rules)     # build 前呼叫，不過直接 raise
+
+DEFAULT_RULES = {
+    # S-B 片長帶 + 死區由 PLATFORM_RULES 提供，這裡展開的是 DEFAULT_PLATFORM 那組
+    **PLATFORM_RULES[DEFAULT_PLATFORM],
+    "dur_max_slack": 0.5,                    # 上限容差（湊整秒用）
+    "first_cut_max": FIRST_CUT_MAX,          # S-C 首刀
+    "loop_tol": LOOP_TOL,                    # S-D loop 對齊容差
+    "tail_clear": TAIL_CLEAR,                # loop 接點淨空
+    "cap_pad": CAP_PAD,                      # S-F 字幕段內留邊
+    "cap_gap": CAP_GAP,                      # S-F 同段多條間隔
+    "cap_min_each": 0.45,                    # 每條字幕至少要有的秒數（塞不下就擋）
+    "nonwhite_max_ratio": NONWHITE_MAX_RATIO,      # S-I white-first
+    "nonwhite_max_colors": NONWHITE_MAX_COLORS,
+    "white_tokens": ("white", "w"),          # 你的色表裡代表「白」的 token
+    "cap_dwell_warn": CAP_DWELL_WARN,        # S-O 中位停留（warn 級）
+    "cap_rate_warn": CAP_RATE_WARN,          # S-O 換句/分（warn 級）
+}
+
+
+def merge_rules(rules: dict = None, platform: str = None) -> dict:
+    """DEFAULT_RULES ← platform 預設 ← 你的 `rules` 覆寫（**後者永遠贏**）。
+
+    平台名／鍵名打錯都當場 raise —— 靜默沿用預設 = 你以為覆寫了其實沒有。
+    """
+    r = dict(DEFAULT_RULES)
+    if platform is not None:
+        if platform not in PLATFORM_RULES:
+            raise AssertionError("unknown platform %r; valid: %s"
+                                 % (platform, ", ".join(sorted(PLATFORM_RULES))))
+        r.update(PLATFORM_RULES[platform])
+    for k, v in (rules or {}).items():
+        if k not in DEFAULT_RULES:
+            raise AssertionError("unknown rule key %r; valid: %s"
+                                 % (k, ", ".join(sorted(DEFAULT_RULES))))
+        r[k] = v
+    return r
+
+
 # ────────────────────────────────────────────── 字幕展開（S-F）
 
-def expand_caps(spec: dict) -> list:
+def expand_caps(spec: dict, rules: dict = None) -> list:
     """caps_by_seg（綁 segment 索引）→ 時間軸字幕；同段多條自動平分。
 
     人不再手算時間 → 「字幕配錯段」在結構上不可能發生（2026-07-27 s17 整組晚一段的教訓）。
     """
+    r = merge_rules(rules)
     bounds, acc = [], 0.0
     for _f, _i, d in spec["segs"]:
         bounds.append((round(acc, 3), round(acc + d, 3)))
@@ -177,13 +224,13 @@ def expand_caps(spec: dict) -> list:
         b0, b1 = bounds[idx]
         items = by[idx]
         n = len(items)
-        usable = (b1 - b0) - CAP_PAD * 2 - CAP_GAP * (n - 1)
-        if usable <= 0.45 * n:
+        usable = (b1 - b0) - r["cap_pad"] * 2 - r["cap_gap"] * (n - 1)
+        if usable <= r["cap_min_each"] * n:
             raise AssertionError(
                 "%s seg%d 長 %.1fs 塞不下 %d 條字幕" % (spec["name"], idx, b1 - b0, n))
         each = usable / n
         for i, (blocks, kind) in enumerate(items):
-            st = round(b0 + CAP_PAD + i * (each + CAP_GAP), 2)
+            st = round(b0 + r["cap_pad"] + i * (each + r["cap_gap"]), 2)
             out.append((st, round(st + each, 2), blocks, kind))
     return sorted(out)
 
@@ -299,8 +346,11 @@ def _battle_result_findings(spec: dict) -> tuple[list[str], list[str]]:
 
 # ────────────────────────────────────────────── 總閘門
 
-def gate_shorts(spec: dict):
-    """回傳 (ok, report)。report["fails"] 非空 = 不准出片。"""
+def gate_shorts(spec: dict, rules: dict = None):
+    """回傳 (ok, report)。report["fails"] 非空 = 不准出片。
+
+    `rules` 逐鍵覆寫門檻（見 DEFAULT_RULES），優先於 spec["platform"] 帶進來的片長帶。
+    """
     fails, warns = [], []
     name = spec.get("name", "?")
 
@@ -325,11 +375,10 @@ def gate_shorts(spec: dict):
     plat = spec.get("platform", DEFAULT_PLATFORM)
     if plat not in PLATFORM_RULES:
         fails.append("S-B 未知平台 %r（可用：%s）" % (plat, "/".join(PLATFORM_RULES)))
-        pr = PLATFORM_RULES[DEFAULT_PLATFORM]
-    else:
-        pr = PLATFORM_RULES[plat]
-    dz = pr["deadzone"]
-    if not (pr["dur_min"] - 0.01 <= dur <= pr["dur_max"] + 0.5):
+        plat = DEFAULT_PLATFORM
+    pr = merge_rules(rules, plat)
+    dz = pr["dur_deadzone"]
+    if not (pr["dur_min"] - 0.01 <= dur <= pr["dur_max"] + pr["dur_max_slack"]):
         if dz and dz[0] <= dur <= dz[1]:
             fails.append("S-B 片長 %.1fs 落在 %d-%ds 死區（兩頭不沾；平台=%s）"
                          % (dur, math.ceil(dz[0]), math.floor(dz[1]), plat))
@@ -338,7 +387,7 @@ def gate_shorts(spec: dict):
                          % (dur, pr["dur_min"], pr["dur_max"], plat))
 
     # ── S-C 首刀 2 秒法則
-    if segs[0][2] > FIRST_CUT_MAX:
+    if segs[0][2] > pr["first_cut_max"]:
         fails.append("S-C 首刀 %.1fs > 2.0s（2 秒內要有變化）" % segs[0][2])
 
     # ── S-D loop：末段須回首段同 clip，且結束點對齊首段起點
@@ -346,7 +395,7 @@ def gate_shorts(spec: dict):
         fails.append("S-D 末段未回首段 clip（loop 不成立）")
     else:
         lend = segs[-1][1] + segs[-1][2]
-        if abs(lend - segs[0][1]) > LOOP_TOL:
+        if abs(lend - segs[0][1]) > pr["loop_tol"]:
             fails.append("S-D loop 未對齊：末段收在 %.1fs、首段起於 %.1fs"
                          "（運鏡片必須對齊末幀==首幀）" % (lend, segs[0][1]))
 
@@ -448,13 +497,15 @@ def gate_shorts(spec: dict):
     # ── S-I white-first
     toks = [t for _i, blocks, _k in caps_bs for t in blocks]
     if toks:
-        nonwhite = [t for t in toks if t[1] not in ("white", "w")]
+        nonwhite = [t for t in toks if t[1] not in tuple(pr["white_tokens"])]
         ratio = len(nonwhite) / len(toks)
         cols = set(t[1] for t in nonwhite)
-        if ratio > NONWHITE_MAX_RATIO:
-            fails.append("S-I 非白字比例 %.0f%% > 35%%" % (ratio * 100))
-        if len(cols) > NONWHITE_MAX_COLORS:
-            fails.append("S-I 非白色數 %d > 2 種：%s" % (len(cols), sorted(cols)))
+        if ratio > pr["nonwhite_max_ratio"]:
+            fails.append("S-I 非白字比例 %.0f%% > %.0f%%"
+                         % (ratio * 100, pr["nonwhite_max_ratio"] * 100))
+        if len(cols) > pr["nonwhite_max_colors"]:
+            fails.append("S-I 非白色數 %d > %d 種：%s"
+                         % (len(cols), pr["nonwhite_max_colors"], sorted(cols)))
 
     # ── S-P 高風險宣稱要付得出證據（無佐證 = FAIL）
     ev = spec.get("evidence") or {}
@@ -470,10 +521,10 @@ def gate_shorts(spec: dict):
         return False, _report(fails, warns, dur=dur)
 
     # ── 展開字幕後再驗（S-H 不跨 cut 由 expand 保證；這裡驗尾淨空）
-    caps = expand_caps(spec)
+    caps = expand_caps(spec, rules)
     content = [c for c in caps if c[3] != "addr"]
-    if content and content[-1][1] > dur - TAIL_CLEAR:
-        fails.append("S-D 末字幕距片尾 <%.1fs（loop 接點要乾淨）" % TAIL_CLEAR)
+    if content and content[-1][1] > dur - pr["tail_clear"]:
+        fails.append("S-D 末字幕距片尾 <%.1fs（loop 接點要乾淨）" % pr["tail_clear"])
 
     # ── S-R 閱讀速率：每條字幕 字數/停留秒（讀不完的字幕=白寫，還毀節奏感）
     for st_, en_, blocks, _k in content:
@@ -500,13 +551,13 @@ def gate_shorts(spec: dict):
         cap_dwell = dwells[len(dwells) // 2] if len(dwells) % 2 else \
             round((dwells[len(dwells) // 2 - 1] + dwells[len(dwells) // 2]) / 2, 3)
         cap_rate = round(len(content) / dur * 60, 1)
-        if cap_dwell > CAP_DWELL_WARN:
+        if cap_dwell > pr["cap_dwell_warn"]:
             warns.append("S-O 字幕中位停留 %.2fs > %.1fs —— 直式的節奏主體是換句不是剪點，"
                          "市面樣本 0.63-1.43s（competitor-vertical-teardown §2）"
-                         % (cap_dwell, CAP_DWELL_WARN))
-        if cap_rate < CAP_RATE_WARN:
+                         % (cap_dwell, pr["cap_dwell_warn"]))
+        if cap_rate < pr["cap_rate_warn"]:
             warns.append("S-O 換句 %.1f 句/分 < %.0f —— 市面樣本 39.7-75.4，字幕偏稀"
-                         % (cap_rate, CAP_RATE_WARN))
+                         % (cap_rate, pr["cap_rate_warn"]))
 
     # ── S-Q 首幀技術品質（warn 級；S-N 內容判斷仍歸人，這裡只抓「選了池裡最軟的一格」）
     q = _first_frame_quality(spec)
@@ -531,11 +582,16 @@ def _attach_addr(spec: dict, rep: dict) -> dict:
     return dict(spec, caps=sorted(caps), _dur=rep["dur"], _warns=rep["warns"])
 
 
-# build 前呼叫：不過直接 raise；過了回傳含展開 caps 的 spec（附地址常駐條）。
-assert_shorts = make_assert(gate_shorts,
-                            lambda spec: spec.get("name", "?"),
-                            "Shorts gate FAIL",
-                            post=_attach_addr)
+def assert_shorts(spec: dict, rules: dict = None) -> dict:
+    """build 前呼叫：不過直接 raise；過了回傳含展開 caps 的 spec（附地址常駐條）。"""
+    merge_rules(rules)          # 先驗鍵名：打錯的話當場 raise，不用等跑完 gate
+    # ⚠️ 往下傳的是**原始 rules**，不是先 merge 好的 dict ——
+    # merge 好的 dict 會蓋掉 spec["platform"] 帶進來的片長帶（平台層在覆寫層之前）。
+    _assert = make_assert(lambda sp: gate_shorts(sp, rules),
+                          lambda sp: sp.get("name", "?"),
+                          "Shorts gate FAIL",
+                          post=_attach_addr)
+    return _assert(spec)
 
 
 # ────────────────────────────────────────────── self-test

@@ -432,8 +432,7 @@ def apply_release_archive(
                 "modified": modified,
             }
         previous_managed = set(previous_state.get("managed_files", []))
-        transaction = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        backup_root = state_dir / "backups" / transaction
+        transaction, backup_root = _reserve_backup_root(state_dir)
         record = {
             "schema_version": 1,
             "transaction": transaction,
@@ -446,7 +445,6 @@ def apply_release_archive(
             "removed": [],
             "status": "PENDING",
         }
-        backup_root.mkdir(parents=True, exist_ok=False)
         if previous_state_path.is_file():
             shutil.copy2(previous_state_path, backup_root / "previous-install-state.json")
         atomic_json(backup_root / "transaction.json", record)
@@ -507,6 +505,28 @@ def apply_release_archive(
         "backup": str(backup_root),
         "migration": record["migration"],
     }
+
+
+def _reserve_backup_root(state_dir: Path) -> tuple[str, Path]:
+    """Claim an unused backup directory for this transaction.
+
+    The stamp is second-granular, so two updates inside the same second would
+    otherwise collide.  A zero-padded ordinal keeps every claim unique while
+    preserving the lexicographic order rollback() relies on to find the newest
+    backup.  Creation stays exist_ok=False so an existing backup is never
+    silently reused.
+    """
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backups = state_dir / "backups"
+    for ordinal in range(1000):
+        transaction = stamp if ordinal == 0 else "%s-%03d" % (stamp, ordinal)
+        backup_root = backups / transaction
+        try:
+            backup_root.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            continue
+        return transaction, backup_root
+    raise RuntimeError("cannot allocate a backup directory for " + stamp)
 
 
 def rollback(install_root: Path, transaction: Optional[str] = None) -> dict:

@@ -52,6 +52,110 @@ BANDS = {
 }
 
 
+# 換句÷剪點 高於這個倍數 → 判定「節奏主體是字幕」。
+# 校準基礎與樣本分布見 knowledge/vertical-teardown-method.md §3。
+CAPTION_DRIVEN_RATIO = 1.15
+
+# 選配套件（缺了只降級）
+OPTIONAL_PKGS = ("rapidocr-onnxruntime", "opencc-python-reimplemented")
+
+
+def rhythm_stats(timestamps, duration):
+    """把一串事件時間戳（秒）變成可跨片比較的節奏統計。
+
+    `timestamps` 可以是剪點（`cuts()` 的輸出）、換句時間（`caption_track()` 的
+    第一欄），或你用 `knowledge/vertical-teardown-method.md` §2 的 ffprobe
+    指令自己導出來的任何時間戳。純 Python，不需要 ffmpeg 也不需要影片。
+
+    回傳 dict：
+        n           事件數
+        per_min     每分鐘幾次（duration <= 0 時為 0.0）
+        gaps        相鄰間隔 list（長度 n-1）
+        gap_median  中位間隔（不足兩點時 None）
+        gap_stdev   間隔母體標準差（不足三點時 0.0；不足兩點 None）
+        gap_min / gap_max
+
+    **為什麼要看標準差**：中位刀距 1.1s 可能是「機械地每 1.1 秒一刀」，
+    也可能是「0.4s 和 3s 交替」。這兩種片給人的感覺完全不同，
+    只看中位數會混成同一種。
+    """
+    ts = sorted(float(t) for t in timestamps)
+    dur = float(duration)
+    gaps = [round(b - a, 3) for a, b in zip(ts, ts[1:])]
+    out = {
+        "n": len(ts),
+        "per_min": round(len(ts) / dur * 60, 2) if dur > 0 else 0.0,
+        "gaps": gaps,
+        "gap_median": None,
+        "gap_stdev": None,
+        "gap_min": None,
+        "gap_max": None,
+    }
+    if gaps:
+        out["gap_median"] = round(st.median(gaps), 2)
+        out["gap_stdev"] = round(st.pstdev(gaps), 2) if len(gaps) > 1 else 0.0
+        out["gap_min"] = round(min(gaps), 2)
+        out["gap_max"] = round(max(gaps), 2)
+    return out
+
+
+def pace_profile(cut_times, caption_times, duration):
+    """比較「剪點」與「換句」兩條節奏軌，判定這支片的節奏主體是誰。
+
+    這是整套拆解裡最有轉用價值的一個數字：換句速率高於刀速率，代表推進感
+    是**文字**在扛而不是剪接在扛 —— 也就是說素材不夠、只有一顆長鏡頭時，
+    不必硬切，把節奏交給字幕即可（`knowledge/vertical-teardown-method.md` §3）。
+
+    參數皆為時間戳 list（秒）＋片長（秒）。純 Python。
+
+    回傳 dict：
+        cuts / captions   兩條軌各自的 `rhythm_stats()`
+        ratio             換句每分 ÷ 剪點每分（剪點為 0 時 None）
+        driver            'captions' / 'cuts' / 'unknown'
+        verdict           一行 ASCII 判讀字串，可直接印
+
+    ⚠️ 這條規則的證據等級是 PLAUSIBLE 不是 PROVEN（樣本全是成功片、沒有失敗
+    對照組）。所以它在 `shorts_gate.py` 是 **warn 不是 fail** —— 這裡也一樣只
+    報數字給人看，不替人決定。
+    """
+    cuts_s = rhythm_stats(cut_times, duration)
+    caps_s = rhythm_stats(caption_times, duration)
+    cpm, lpm = cuts_s["per_min"], caps_s["per_min"]
+
+    if cpm <= 0:
+        ratio, driver = None, "unknown"
+        verdict = "no cuts detected -> cannot compare (single take, or lower --thresh)"
+    else:
+        ratio = round(lpm / cpm, 2)
+        driver = "captions" if ratio > CAPTION_DRIVEN_RATIO else "cuts"
+        verdict = "captions/cuts = %.2fx  ->  rhythm is %s-driven" % (
+            ratio, "CAPTION" if driver == "captions" else "CUT")
+    return {"cuts": cuts_s, "captions": caps_s, "ratio": ratio,
+            "driver": driver, "verdict": verdict}
+
+
+def ocr_status():
+    """探測選配套件是否可用。回傳 (ocr_ok, s2t_ok, hint)。
+
+    hint 是給使用者看的 `pip install ...` 字串（全裝好時為空字串）。
+    只做 import 探測，不建立 OCR engine（建 engine 會載模型、很慢）。
+    """
+    missing = []
+    try:
+        import rapidocr_onnxruntime            # noqa: F401
+        ocr_ok = True
+    except Exception:                          # noqa: BLE001 — 缺套件或 onnx 載入失敗都算沒有
+        ocr_ok = False
+        missing.append(OPTIONAL_PKGS[0])
+    try:
+        import opencc                          # noqa: F401
+        s2t_ok = True
+    except Exception:                          # noqa: BLE001
+        s2t_ok = False
+        missing.append(OPTIONAL_PKGS[1])
+    return ocr_ok, s2t_ok, ("pip install " + " ".join(missing)) if missing else ""
+
+
 def _run(argv):
     return subprocess.run(argv, capture_output=True, text=True, errors="replace")
 
@@ -204,7 +308,7 @@ def teardown(path, band="wide"):
     if cut_iv and cap_iv:
         r = (len(cap_ts) / dur) / max(len(ct) / dur, 1e-9)
         print("  換句/剪點 = %.1fx  ->  %s" %
-              (r, "節奏主體是字幕" if r > 1.15 else "節奏主體是剪點"))
+              (r, "節奏主體是字幕" if r > CAPTION_DRIVEN_RATIO else "節奏主體是剪點"))
 
     print("\n  -- 自動抽出的字幕腳本（OCR + s2twp；**需人工複核**）--")
     for t, txt in caps:
