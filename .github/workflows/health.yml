@@ -32,11 +32,16 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install ffmpeg
+      - name: Install ffmpeg and a CJK font
+        # 字型不是選配：tracked_typography.font() 找不到 CJK 字型會 raise，
+        # 讓 tracking 自我測試變成 RED。fonts-noto-cjk 提供
+        # /usr/share/fonts/opentype/noto/NotoSansCJK-*.ttc，正是
+        # src/platform_compat.py 的 Linux 候選清單第一順位。
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-noto-cjk
           ffmpeg -version | head -1
+          python -c "import sys; sys.path.insert(0, 'src'); from platform_compat import find_cjk_font; print('CJK font:', find_cjk_font())"
 
       - name: Install Python dependencies
         # opencv 必須是 contrib 版：一般的 opencv-python 沒有 CSRT tracker，
