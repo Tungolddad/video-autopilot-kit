@@ -138,7 +138,9 @@ def scan(folder_id: str) -> dict:
                  "填表規則全文（不必再讀 shorts-mastery）：",
                  "1. S-J 讀畫面的字：品名+價格只取該主體正上方那張牌；讀不到留白不編",
                  "   （寫錯品名=比沒寫更糟；前科：焙茶$85 套到開心果盤）。",
-                 "2. S-A 開場：首條字幕必含 place 大字，第二條=一句這是什麼。",
+                 "2. S-A 開場：seg0 首條必含 place 大字；「一句這是什麼」放 seg1 首條，",
+                 "   不要跟 hook 擠 seg0 —— seg0 受 S-C 限制 <=2.0s，兩條字幕會各只剩 ~0.79s，",
+                 "   超過 5 個字就被 S-R 擋（骨架已照這個排法產生）。",
                  "3. S-N 首幀【人工項，gate 擋不了】：seg0 首幀=近景高對比主體。",
                  "   自動排的 hook 若是遠景/地面/空景→自己換（實測 36% vs 72.5% 續看率）。",
                  "   build 後看 _out/_qa/FIRSTFRAME.jpg 自查。",
@@ -176,8 +178,11 @@ def scan(folder_id: str) -> dict:
                   "    #   ⚠️ 品名+價格只能取「該主體正上方那張牌」；讀不到就不編",
                   "    caps_by_seg=[",
                   '        (0, [("TODO 地名/店名", "gold")], "hook"),',
-                  '        (0, [("TODO 一句這是什麼", "white")], "sub"),']
-        for i in range(1, max(1, len(segs) - 1)):
+                  '        # what 放 seg1 而不是跟 hook 擠 seg0：seg0 受 S-C 限制 <=2.0s，',
+                  '        # 塞兩條的話每條只剩 ~0.79s，任何超過 5 個字的說明都會被 S-R 擋下。',
+                  '        # S-A 允許 what 落在 seg1 首條（shorts_gate.py 的 S-A 註解）。',
+                  '        (1, [("TODO 一句這是什麼", "white")], "sub"),']
+        for i in range(2, max(1, len(segs) - 1)):
             lines.append('        (%d, [("TODO seg%d 的內容", "white")], "sub"),' % (i, i))
         lines += ["    ],",
                   "    # S-P：高風險宣稱的佐證（key=字幕原文；frame: 哪格看到什麼 / sign: 哪張牌逐字讀 /",

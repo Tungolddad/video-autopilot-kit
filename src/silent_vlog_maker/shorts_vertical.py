@@ -23,10 +23,14 @@ if _AUTOPILOT not in sys.path:
     sys.path.insert(0, _AUTOPILOT)
 import art_direction as art
 import editorial_templates as editorial
+from project_paths import discover_project_root
 from storage_lifecycle import atomic_publish
 from silent_vlog_maker.shorts_audio import loudnorm_two_pass as _loudnorm_two_pass
 
-_PROJECT_ROOT = os.path.normpath(os.path.join(_AUTOPILOT, "..", "..", ".."))
+# _AUTOPILOT 已經是 <repo>/src，再往上三層會衝出專案外（實測落在 /home），
+# 讓所有相對素材路徑都解析到不存在的位置。跟 codebase 其餘部分一樣走
+# discover_project_root()：認 AUTOPILOT_MANIFEST.json，不靠層數硬數。
+_PROJECT_ROOT = str(discover_project_root(_AUTOPILOT))
 
 # ── encoding 顯式 utf-8（避免 Windows cp950 對中文路徑/輸出 crash；M96 bug fix）──
 def _run(args):
@@ -609,7 +613,14 @@ def _apply_motion_asset_cues(video_in, visual_plan, base, total):
             continue
         if dur < .12 or t < 0 or t >= total:
             continue
-        rel = str(cue.get("path", "")).replace("/", os.sep)
+        raw = str(cue.get("path", ""))
+        if raw.startswith("procedural://"):
+            # motion pack 還沒產生時 load_manifest() 會回傳 procedural:// 佔位路徑，
+            # 它不是檔案，拼進專案根只會得到一個看不懂的假路徑。直接說怎麼修。
+            raise FileNotFoundError(
+                "motion pack not built yet (%s); run: "
+                "python src/motion_asset_pack.py build --aspect all" % raw)
+        rel = raw.replace("/", os.sep)
         asset = rel if os.path.isabs(rel) else os.path.join(_PROJECT_ROOT, rel)
         if not os.path.isfile(asset):
             raise FileNotFoundError("motion asset missing: " + asset)

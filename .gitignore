@@ -1,6 +1,8 @@
 # ── 個人化檔案（採用者填的，不該進公開 repo）──
 profiles/
 channel_state.json
+# publish_hub 在每個工作區執行時產生（內含時間戳），不在任何 release manifest 裡
+00_發布中樞_從這裡開始.md
 config.py
 *.local.*
 .video-autopilot/

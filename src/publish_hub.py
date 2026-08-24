@@ -132,14 +132,31 @@ def load_plan(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     return env.get("SPEC", {}), env.get("COPY", {})
 
 
+def short_dir(short_id: int) -> Path:
+    """Inbox 資料夾。id 是數字但資料夾名是字串，"01" 與 "1" 是同一支片。
+
+    migrate_ready_shorts() 用 int(資料夾名) 發現片子，若這裡只認 str(short_id)，
+    任何補零的資料夾（"01"）都會發現得到、卻回頭找不到 —— 成片已經做好也一樣。
+    優先精確符合，其次找數值相等的既有資料夾。
+    """
+    exact = SHORTS_ROOT / str(short_id)
+    if exact.is_dir() or not SHORTS_ROOT.is_dir():
+        return exact
+    for candidate in sorted(SHORTS_ROOT.iterdir()):
+        if (candidate.is_dir() and candidate.name.isdigit()
+                and int(candidate.name) == short_id):
+            return candidate
+    return exact
+
+
 def _short_plan(short_id: int) -> tuple[dict[str, Any], dict[str, Any], Path]:
-    path = SHORTS_ROOT / str(short_id) / "_plan.py"
+    path = short_dir(short_id) / "_plan.py"
     spec, copy = load_plan(path)
     return spec, copy, path
 
 
 def find_short_source(short_id: int) -> Path | None:
-    current = SHORTS_ROOT / str(short_id) / "_out" / "current.mp4"
+    current = short_dir(short_id) / "_out" / "current.mp4"
     if current.is_file():
         return current
     if LEGACY_READY.is_dir():
@@ -150,7 +167,7 @@ def find_short_source(short_id: int) -> Path | None:
     matches = sorted(published.glob(f"s{short_id}_*.mp4")) if published.is_dir() else []
     if matches:
         return matches[0]
-    out_dir = SHORTS_ROOT / str(short_id) / "_out"
+    out_dir = short_dir(short_id) / "_out"
     candidates = [path for path in out_dir.glob("*.mp4")
                   if all(token not in path.stem.lower() for token in ("_cap", "_vis"))]
     return sorted(candidates)[0] if candidates else None
@@ -500,7 +517,7 @@ def migrate_ready_shorts() -> list[dict]:
             except (OSError, ValueError):
                 pass
         else:
-            quality_path = SHORTS_ROOT / str(short_id) / "_out" / "_qa" / "QUALITY_95.json"
+            quality_path = short_dir(short_id) / "_out" / "_qa" / "QUALITY_95.json"
             if quality_path.is_file():
                 try:
                     quality_status = str(json.loads(
